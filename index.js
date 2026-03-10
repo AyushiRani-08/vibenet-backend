@@ -188,4 +188,10 @@ app.delete('/api/delete-like/:videoId', async (req, res) => {
     }
 });
 
-app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
+// Export for Vercel serverless
+module.exports = app;
+
+// For local development
+if (require.main === module) {
+    app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
+}
