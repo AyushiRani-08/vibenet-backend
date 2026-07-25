@@ -1,35 +1,16 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
-require('dotenv').config();
+require('dotenv').config({ override: true });
 
 const app = express();
 app.use(express.json());
 
-// CORS configuration for deployment
-const allowedOrigins = [
-    'http://localhost:5173',
-    'http://localhost:3000',
-    process.env.FRONTEND_URL // Add your deployed frontend URL here
-];
-
+// Allow all origins during development
 app.use(cors({
-    origin: function(origin, callback) {
-        // Allow requests with no origin (mobile apps, Postman, etc.)
-        if (!origin) return callback(null, true);
-        if (allowedOrigins.indexOf(origin) === -1) {
-            const msg = 'The CORS policy does not allow access from this origin.';
-            return callback(new Error(msg), false);
-        }
-        return callback(null, true);
-    },
+    origin: true,
     credentials: true
 }));
-
-// Connect to MongoDB (Replace with your connection string in .env)
-mongoose.connect(process.env.MONGO_URI)
-    .then(() => console.log("✅ Connected to MongoDB"))
-    .catch((err) => console.log("❌ DB Connection Error:", err));
 
 const PORT = process.env.PORT || 5000;
 
@@ -41,22 +22,26 @@ const Like = require('./models/Like');
 app.post('/api/toggle-save-video', async (req, res) => {
     try {
         const { videoId, title, thumbnail, channelTitle } = req.body;
-        
-        // Check if video already exists
+        if (!videoId) return res.status(400).json({ error: "videoId is required" });
+
         const existingVideo = await Video.findOne({ videoId });
-        
+
         if (existingVideo) {
-            // If exists, delete it (unsave)
             await Video.deleteOne({ videoId });
             res.status(200).json({ message: "Video removed from saved", saved: false });
         } else {
-            // If doesn't exist, save it
-            const newVideo = new Video({ videoId, title, thumbnail, channelTitle });
+            const newVideo = new Video({
+                videoId,
+                title: title || `Video ${videoId}`,
+                thumbnail: thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                channelTitle: channelTitle || 'YouTube Channel'
+            });
             await newVideo.save();
             res.status(201).json({ message: "Video saved successfully", saved: true });
         }
     } catch (err) {
-        res.status(500).json({ error: "Failed to toggle save video" });
+        console.error("Error in toggle-save-video:", err);
+        res.status(500).json({ error: "Failed to toggle save video", details: err.message });
     }
 });
 
@@ -71,7 +56,7 @@ app.get('/api/check-saved/:videoId', async (req, res) => {
     }
 });
 
-// ROUTE 3: Fetch all saved videos (For your 'Saved Videos' page)
+// ROUTE 3: Fetch all saved videos
 app.get('/api/get-videos', async (req, res) => {
     try {
         const videos = await Video.find().sort({ savedAt: -1 });
@@ -93,19 +78,24 @@ app.delete('/api/delete-video/:videoId', async (req, res) => {
 });
 
 // ============ WATCH HISTORY ROUTES ============
-// Add to history (auto-track when video is watched)
 app.post('/api/add-to-history', async (req, res) => {
     try {
         const { videoId, title, thumbnail, channelTitle } = req.body;
-        const newHistory = new History({ videoId, title, thumbnail, channelTitle });
+        if (!videoId) return res.status(400).json({ error: "videoId is required" });
+        const newHistory = new History({
+            videoId,
+            title: title || `Video ${videoId}`,
+            thumbnail: thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+            channelTitle: channelTitle || 'YouTube Channel'
+        });
         await newHistory.save();
         res.status(201).json({ message: "Added to history" });
     } catch (err) {
-        res.status(500).json({ error: "Failed to add to history" });
+        console.error("Error in add-to-history:", err);
+        res.status(500).json({ error: "Failed to add to history", details: err.message });
     }
 });
 
-// Get all watch history
 app.get('/api/get-history', async (req, res) => {
     try {
         const history = await History.find().sort({ watchedAt: -1 }).limit(100);
@@ -115,7 +105,6 @@ app.get('/api/get-history', async (req, res) => {
     }
 });
 
-// Clear all history
 app.delete('/api/clear-history', async (req, res) => {
     try {
         await History.deleteMany({});
@@ -125,7 +114,6 @@ app.delete('/api/clear-history', async (req, res) => {
     }
 });
 
-// Delete single history entry
 app.delete('/api/delete-history/:id', async (req, res) => {
     try {
         const { id } = req.params;
@@ -136,27 +124,83 @@ app.delete('/api/delete-history/:id', async (req, res) => {
     }
 });
 
+// ============ DASHBOARD STATS ROUTE ============
+app.get('/api/get-stats', async (req, res) => {
+    try {
+        const [likeCount, saveCount, historyDocs] = await Promise.all([
+            Like.countDocuments(),
+            Video.countDocuments(),
+            History.find().sort({ watchedAt: -1 }).limit(200),
+        ]);
+
+        // Category frequency from history
+        const categoryMap = {};
+        historyDocs.forEach(h => {
+            const cat = h.channelTitle || 'Unknown';
+            categoryMap[cat] = (categoryMap[cat] || 0) + 1;
+        });
+        const topChannels = Object.entries(categoryMap)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 5)
+            .map(([name, count]) => ({ name, count }));
+
+        // Watch activity by day of week (last 200 entries)
+        const dayMap = { Sun:0, Mon:0, Tue:0, Wed:0, Thu:0, Fri:0, Sat:0 };
+        const days = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+        historyDocs.forEach(h => {
+            const d = new Date(h.watchedAt);
+            dayMap[days[d.getDay()]]++;
+        });
+        const activityByDay = days.map(d => ({ day: d, count: dayMap[d] }));
+
+        // Most active day
+        const mostActiveDay = activityByDay.reduce((a, b) => a.count > b.count ? a : b, { day: 'N/A', count: 0 });
+
+        // Recent liked videos (last 3)
+        const recentLiked = await Like.find().sort({ likedAt: -1 }).limit(3);
+
+        res.json({
+            totalLiked: likeCount,
+            totalSaved: saveCount,
+            totalWatched: historyDocs.length,
+            topChannels,
+            activityByDay,
+            mostActiveDay: mostActiveDay.day,
+            recentLiked,
+        });
+    } catch (err) {
+        console.error('Stats error:', err);
+        res.status(500).json({ error: 'Failed to fetch stats' });
+    }
+});
+
 // ============ LIKE/DISLIKE ROUTES ============
-// Toggle like a video
 app.post('/api/toggle-like-video', async (req, res) => {
     try {
         const { videoId, title, thumbnail, channelTitle } = req.body;
+        if (!videoId) return res.status(400).json({ error: "videoId is required" });
+
         const existingLike = await Like.findOne({ videoId });
-        
+
         if (existingLike) {
             await Like.deleteOne({ videoId });
             res.status(200).json({ message: "Video unliked", liked: false });
         } else {
-            const newLike = new Like({ videoId, title, thumbnail, channelTitle });
+            const newLike = new Like({
+                videoId,
+                title: title || `Video ${videoId}`,
+                thumbnail: thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                channelTitle: channelTitle || 'YouTube Channel'
+            });
             await newLike.save();
             res.status(201).json({ message: "Video liked", liked: true });
         }
     } catch (err) {
-        res.status(500).json({ error: "Failed to toggle like" });
+        console.error("Error in toggle-like-video:", err);
+        res.status(500).json({ error: "Failed to toggle like", details: err.message });
     }
 });
 
-// Check if video is liked
 app.get('/api/check-liked/:videoId', async (req, res) => {
     try {
         const { videoId } = req.params;
@@ -167,7 +211,6 @@ app.get('/api/check-liked/:videoId', async (req, res) => {
     }
 });
 
-// Get all liked videos
 app.get('/api/get-liked-videos', async (req, res) => {
     try {
         const likes = await Like.find().sort({ likedAt: -1 });
@@ -177,7 +220,6 @@ app.get('/api/get-liked-videos', async (req, res) => {
     }
 });
 
-// Delete a liked video
 app.delete('/api/delete-like/:videoId', async (req, res) => {
     try {
         const { videoId } = req.params;
@@ -188,10 +230,31 @@ app.delete('/api/delete-like/:videoId', async (req, res) => {
     }
 });
 
+// Connect to MongoDB FIRST, then start server
+const mongoUri = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/VibeNet';
+
+mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 5000 })
+    .then(() => {
+        console.log("✅ Connected to MongoDB:", mongoUri);
+        app.listen(PORT, () => {
+            console.log(`🚀 Server running on port ${PORT}`);
+        });
+    })
+    .catch((err) => {
+        console.error("❌ MongoDB connection failed:", err.message);
+        console.log("🔄 Trying local fallback: mongodb://127.0.0.1:27017/VibeNet");
+        mongoose.connect('mongodb://127.0.0.1:27017/VibeNet', { serverSelectionTimeoutMS: 5000 })
+            .then(() => {
+                console.log("✅ Connected to Local MongoDB!");
+                app.listen(PORT, () => {
+                    console.log(`🚀 Server running on port ${PORT}`);
+                });
+            })
+            .catch((localErr) => {
+                console.error("❌ Could not connect to any MongoDB:", localErr.message);
+                process.exit(1);
+            });
+    });
+
 // Export for Vercel serverless
 module.exports = app;
-
-// For local development
-if (require.main === module) {
-    app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
-}
